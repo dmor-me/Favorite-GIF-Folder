@@ -1,0 +1,76 @@
+{
+  "api": 1,
+  "id": "io.github.dmor-me.favorite-gif-folders",
+  "name": "Favorite GIF Folders",
+  "version": "1.0.0",
+  "description": "Organize favorite GIFs into folders and categories, with bulk moves and shareable collections.",
+  "authors": [
+    "dmor-me"
+  ],
+  "license": "GPL-3.0-or-later",
+  "homepage": "https://github.com/dmor-me/Favorite-GIF-Folder",
+  "source": "https://github.com/dmor-me/Favorite-GIF-Folder",
+  "wasm": "plugin.wasm",
+  "icon": "assets/icon.png",
+  "activation": {
+    "on": [
+      "startup",
+      "menu"
+    ]
+  },
+  "permissions": {
+    "capabilities": [
+      "storage",
+      "ui.modify",
+      "media.read",
+      "messages.send",
+      "files.open",
+      "files.save",
+      "network"
+    ],
+    "network": [
+      "*.tenor.com",
+      "*.giphy.com",
+      "*.klipy.com",
+      "*.klipy.co",
+      "*.discordapp.net",
+      "*.discordapp.com",
+      "*.discord.com"
+    ]
+  },
+  "limits": {
+    "memory_pages": 1024,
+    "storage_bytes": 16777216,
+    "http_response_bytes": 4194304
+  },
+  "settings": [
+    {
+      "key": "visible_only",
+      "type": "bool",
+      "label": "Render visible GIFs only",
+      "description": "Only mounts cards near the visible part of the gallery.",
+      "default": true
+    },
+    {
+      "key": "lazy_previews",
+      "type": "bool",
+      "label": "Load previews lazily",
+      "description": "Fetches thumbnails near the viewport instead of the whole page.",
+      "default": true
+    },
+    {
+      "key": "pause_offscreen",
+      "type": "bool",
+      "label": "Pause offscreen animations",
+      "description": "Stops preview playback when a card leaves the viewport.",
+      "default": true
+    },
+    {
+      "key": "hover_only",
+      "type": "bool",
+      "label": "Animate on hover only",
+      "description": "Shows the first frame until the pointer is over a GIF.",
+      "default": false
+    }
+  ]
+}
