@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use yapfast_pdk::prelude::*;
-const PAGE: usize = 200;
+pub(crate) const PAGE: usize = 20;
+
+pub(crate) fn gif_id(url: &str) -> String {
+    hash(url)[..48].to_owned()
+}
 fn hash(s: &str) -> String {
     format!("{:x}", Sha256::digest(s.as_bytes()))
 }
@@ -15,21 +19,23 @@ fn key(account: &str, kind: &str, id: &str) -> String {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-struct Ui {
-    active: String,
-    query: String,
-    page: usize,
-    selection_mode: bool,
-    selected: BTreeSet<String>,
-    destination: String,
-    new_name: String,
-    new_kind: String,
-    parent: String,
-    edit_id: String,
-    edit_name: String,
-    delete_id: String,
-    collection_name: String,
-    error: String,
+pub(crate) struct Ui {
+    pub(crate) active: String,
+    pub(crate) query: String,
+    pub(crate) page: usize,
+    pub(crate) selection_mode: bool,
+    pub(crate) selected: BTreeSet<String>,
+    pub(crate) destination: String,
+    pub(crate) new_name: String,
+    pub(crate) new_kind: String,
+    pub(crate) parent: String,
+    pub(crate) edit_id: String,
+    pub(crate) edit_name: String,
+    pub(crate) delete_id: String,
+    pub(crate) collection_name: String,
+    pub(crate) error: String,
+    #[serde(skip)]
+    pub(crate) new_url: String,
 }
 impl Ui {
     fn fresh() -> Self {
@@ -76,16 +82,18 @@ struct Action {
     room: String,
 }
 enum Op {
-    Features,
     Account,
     Verify(Action),
     Meta,
     Library(String),
     Ui,
-    Setting(String),
-    Watch,
-    Favorite(usize),
-    Import,
+    Import(String),
+    ImportRead {
+        account: String,
+        body: u64,
+        size: usize,
+        data: Vec<u8>,
+    },
     Export,
     Sent,
     Commit,
@@ -103,20 +111,11 @@ struct Folders {
     ui: Ui,
     meta_exists: bool,
     ready: bool,
-    supported: bool,
     loading: usize,
     open: bool,
     pending: BTreeMap<u64, Op>,
     queue: VecDeque<Action>,
     commit: Option<Commit>,
-    favorites: Vec<Favorite>,
-    loading_favorites: bool,
-    retry_favorites: bool,
-    retries: usize,
-    virtualize: bool,
-    lazy: bool,
-    pause: bool,
-    hover: bool,
 }
 impl Default for Folders {
     fn default() -> Self {
@@ -126,20 +125,11 @@ impl Default for Folders {
             ui: Ui::fresh(),
             meta_exists: false,
             ready: false,
-            supported: false,
             loading: 0,
             open: false,
             pending: BTreeMap::new(),
             queue: VecDeque::new(),
             commit: None,
-            favorites: vec![],
-            loading_favorites: false,
-            retry_favorites: false,
-            retries: 0,
-            virtualize: true,
-            lazy: true,
-            pause: true,
-            hover: false,
         }
     }
 }
@@ -170,20 +160,19 @@ impl Folders {
         let _ = self.request("ui.notice", json!({"text":text}), None);
     }
     fn buttons(&mut self) {
-        for slot in ["composer", "gif_picker"] {
-            let _=self.request("ui.set_slot",json!({"slot":slot,"tree":{"rows":[{"cells":[{"kind":"button","id":"open","text":"Favorite Folders","src":if slot=="composer"{"icon:gif-collections"}else{""}}]}]}}),None);
-        }
+        let _ = self.request("ui.set_slot", json!({
+            "slot":"composer","tree":{"rows":[{"cells":[
+                {"kind":"button","id":"open","text":"Favorite GIF Folders","src":"asset:folders"}
+            ]}]}
+        }), None);
     }
     fn reset_account(&mut self, id: String) {
         self.pending
-            .retain(|_, op| matches!(op, Op::Features | Op::Account | Op::Setting(_) | Op::Watch));
-        self.loading_favorites = false;
-        self.retry_favorites = false;
+            .retain(|_, op| matches!(op, Op::Account | Op::Import(_) | Op::ImportRead { .. }));
         self.account = id;
         self.ready = false;
         self.workspace = Workspace::default();
         self.ui = Ui::fresh();
-        self.favorites.clear();
         self.meta_exists = false;
         self.loading = 0;
         self.commit = None;
@@ -198,18 +187,19 @@ impl Folders {
         )
     }
     fn answer(&mut self, op: Op, answer: HostReturn) -> std::result::Result<(), String> {
-        let value=match answer{HostReturn::Ok(value)=>value,HostReturn::Unsupported=>return Err("This plugin needs an Enhanced build with native media-browser support. Install the compatible Enhanced update first.".into()),HostReturn::Denied{reason}=>return self.failed(op,reason),HostReturn::Error{message}=>return self.failed(op,message),HostReturn::Pending{..}=>return Ok(())};
-        match op {
-            Op::Features => {
-                if value["media_browser"].as_u64() != Some(1) {
-                    return Err(
-                        "The native media browser is unavailable in this Enhanced build.".into(),
-                    );
-                }
-                self.supported = true;
-                self.buttons();
-                self.pump();
+        let value = match answer {
+            HostReturn::Ok(value) => value,
+            HostReturn::Unsupported => {
+                return self.failed(
+                    op,
+                    "This action is unavailable in this Yapfast build.".into(),
+                );
             }
+            HostReturn::Denied { reason } => return self.failed(op, reason),
+            HostReturn::Error { message } => return self.failed(op, message),
+            HostReturn::Pending { .. } => return Ok(()),
+        };
+        match op {
             Op::Account => {
                 if let Some(id) = value["id"].as_str().filter(|s| !s.is_empty()) {
                     self.load_account(id.into())?;
@@ -334,67 +324,59 @@ impl Folders {
                 self.ready = true;
                 self.pump();
             }
-            Op::Setting(key) => {
-                self.setting(&key, value);
-                if self.open {
-                    self.draw()?;
-                }
-            }
-            Op::Watch => {
-                if let Some(changed) = value["changed"].as_object() {
-                    for (k, v) in changed {
-                        self.setting(k, v.clone());
-                    }
-                }
-                if self.open {
-                    self.draw()?;
-                }
-            }
-            Op::Favorite(offset) => {
-                if !value["loaded"].as_bool().unwrap_or(false) {
-                    self.retry_favorites = true;
-                    self.retries += 1;
-                    if self.retries > 80 {
-                        self.loading_favorites = false;
-                        self.retry_favorites = false;
-                        self.ui.error =
-                            "Favorites could not be loaded. Check your connection, then refresh."
-                                .into();
-                    } else {
-                        timers::after(250, "favorites").map_err(|e| e.to_string())?;
-                    }
-                } else {
-                    if offset == 0 {
-                        self.favorites.clear();
-                    }
-                    let items: Vec<Favorite> = json::from_value(value["items"].clone())
-                        .map_err(|_| "The host returned invalid favorites")?;
-                    for gif in items {
-                        if link(&gif.url) && link(&gif.src) {
-                            self.favorites.push(gif)
+            Op::Import(account) => {
+                if value["opened"].as_bool() == Some(true) {
+                    let body = value["body"]
+                        .as_u64()
+                        .ok_or("The file picker returned no file.")?;
+                    let size = value["bytes"].as_u64().unwrap_or(u64::MAX);
+                    if size > MAX_FILE_BYTES as u64 || account != self.account {
+                        self.release_file(body);
+                        if account == self.account {
+                            return Err("Choose a collection JSON file under 900 KB.".into());
                         }
-                    }
-                    let total = value["total"].as_u64().unwrap_or(0).min(MAX_GIFS as u64) as usize;
-                    if self.favorites.len() < total && self.favorites.len() > offset {
-                        self.fetch_favorites(self.favorites.len())?;
                     } else {
-                        self.loading_favorites = false;
-                        self.favorites.sort_by(|a, b| b.order.total_cmp(&a.order));
+                        self.read_file(account, body, size as usize, Vec::new())?;
                     }
-                }
-                if self.open {
-                    self.draw()?;
                 }
             }
-            Op::Import => {
-                if let Some(text) = value.as_str() {
-                    let before = self.workspace.clone();
-                    let before_ui = self.ui.clone();
-                    let id = self.next_id("collection");
-                    self.workspace.import(text, id)?;
-                    self.ui = Ui::fresh();
-                    self.ui.collection_name = self.workspace.active().name.clone();
-                    self.save_candidate(before, before_ui)?;
+            Op::ImportRead {
+                account,
+                body,
+                size,
+                mut data,
+            } => {
+                let piece = value["data_base64"]
+                    .as_str()
+                    .and_then(yapfast_pdk::wire::base64::decode);
+                let Some(piece) = piece.filter(|piece| {
+                    account == self.account
+                        && value["offset"].as_u64() == Some(data.len() as u64)
+                        && data.len() + piece.len() <= size
+                }) else {
+                    self.release_file(body);
+                    return Err("The selected file could not be read.".into());
+                };
+                data.extend(piece);
+                if value["eof"].as_bool() == Some(true) {
+                    self.release_file(body);
+                    if data.len() != size {
+                        return Err("The selected file ended early.".into());
+                    }
+                    let text =
+                        String::from_utf8(data).map_err(|_| "The file must contain UTF-8 JSON.")?;
+                    self.enqueue(Action {
+                        id: "import-result".into(),
+                        value: text,
+                        room: account,
+                    });
+                } else if data.len() >= size
+                    || data.len() == value["offset"].as_u64().unwrap_or(0) as usize
+                {
+                    self.release_file(body);
+                    return Err("The selected file could not be read completely.".into());
+                } else {
+                    self.read_file(account, body, size, data)?;
                 }
             }
             Op::Sent => {
@@ -424,10 +406,7 @@ impl Folders {
                     self.ui = commit.before_ui;
                 }
             }
-            Op::Favorite(_) => {
-                self.loading_favorites = false;
-                self.retry_favorites = false;
-            }
+            Op::ImportRead { body, .. } => self.release_file(body),
             Op::UiWrite => {
                 log::warn(format!("View preferences were not saved: {message}"));
                 return Ok(());
@@ -451,17 +430,6 @@ impl Folders {
             Some(Op::Ui),
         )
     }
-    fn setting(&mut self, key: &str, value: Value) {
-        if let Some(value) = value.as_bool() {
-            match key {
-                "visible_only" => self.virtualize = value,
-                "lazy_previews" => self.lazy = value,
-                "pause_offscreen" => self.pause = value,
-                "hover_only" => self.hover = value,
-                _ => {}
-            }
-        }
-    }
     fn persist_ui(&mut self) {
         if self.ready {
             let _ = self.request(
@@ -484,33 +452,40 @@ impl Folders {
         }
         unreachable!()
     }
-    fn native(&self) -> &[Favorite] {
-        if self.workspace.active_id == "mine" {
-            &self.favorites
-        } else {
-            &[]
-        }
-    }
     fn shown(&self) -> Vec<Favorite> {
         self.workspace
             .active()
             .library
-            .visible(self.native(), &self.ui.active, &self.ui.query)
+            .visible(&[], &self.ui.active, &self.ui.query)
     }
     fn find_gif(&self, id: &str) -> Option<Favorite> {
         self.workspace
             .active()
             .library
-            .visible(self.native(), "all", "")
-            .into_iter()
-            .find(|g| hash(&g.url) == id)
+            .saved
+            .iter()
+            .find(|gif| gif_id(&gif.url) == id)
+            .cloned()
     }
-    fn fetch_favorites(&mut self, offset: usize) -> std::result::Result<(), String> {
-        self.loading_favorites = true;
+    fn release_file(&mut self, body: u64) {
+        let _ = self.request("http.release", json!({"body": body}), None);
+    }
+    fn read_file(
+        &mut self,
+        account: String,
+        body: u64,
+        size: usize,
+        data: Vec<u8>,
+    ) -> crate::model::Result<()> {
         self.request(
-            "gifs.favorites",
-            json!({"offset":offset,"limit":200}),
-            Some(Op::Favorite(offset)),
+            "http.read",
+            json!({"body":body,"offset":data.len(),"length":262144}),
+            Some(Op::ImportRead {
+                account,
+                body,
+                size,
+                data,
+            }),
         )
     }
     fn enqueue(&mut self, action: Action) {
@@ -522,7 +497,7 @@ impl Folders {
             if last.id == action.id
                 && matches!(
                     action.id.as_str(),
-                    "query" | "new-name" | "edit-name" | "collection-name"
+                    "query" | "new-name" | "edit-name" | "collection-name" | "new-url"
                 )
             {
                 *last = action;
@@ -537,8 +512,7 @@ impl Folders {
         // A wake-up click can arrive before startup's account reply. Keep it
         // queued until startup loads the saved view, then verify the account
         // again before acting. The pending calls are the source of truth.
-        if !self.supported
-            || self.commit.is_some()
+        if self.commit.is_some()
             || (!self.ready && !self.account.is_empty())
             || self
                 .pending
@@ -620,9 +594,70 @@ impl Folders {
         }
         Ok(())
     }
-    fn action(&mut self, a: Action) -> std::result::Result<(), String> {
+    fn action(&mut self, mut a: Action) -> std::result::Result<(), String> {
         let before = self.workspace.clone();
         let before_ui = self.ui.clone();
+        let lib = &self.workspace.active().library;
+        match a.id.as_str() {
+            id if id.starts_with("rename:") || id.starts_with("delete:") => {
+                let (action, key) = id.split_once(':').expect("matched an action prefix");
+                let item = lib
+                    .folders
+                    .iter()
+                    .map(|item| &item.id)
+                    .chain(lib.categories.iter().map(|item| &item.id))
+                    .find(|id| gif_id(id) == key);
+                let Some(item) = item else {
+                    return Ok(());
+                };
+                a.id = format!("{action}:{item}");
+            }
+            "collection-label" => {
+                let Some(item) = self
+                    .workspace
+                    .collections
+                    .iter()
+                    .find(|item| item.name == a.value)
+                else {
+                    return Ok(());
+                };
+                a.value = item.id.clone();
+                a.id = "collection".into();
+            }
+            "show-all" | "show-unfiled" => {
+                a.value = a.id.trim_start_matches("show-").into();
+                a.id = "navigation".into();
+            }
+            "no-category" | "dest-unfiled" => {
+                let unfiled = a.id == "dest-unfiled";
+                a.id = if unfiled { "destination" } else { "new-parent" }.into();
+                a.value = if unfiled { "unfiled" } else { "" }.into();
+            }
+            "create-folder" | "create-category" => {
+                self.ui.new_kind = a.id.trim_start_matches("create-").into();
+                a.id = "create".into();
+            }
+            id if id.starts_with("folder-label:") || id.starts_with("dest-label:") => {
+                let Some(item) = lib.folders.iter().find(|item| item.name == a.value) else {
+                    return Ok(());
+                };
+                a.value = item.id.clone();
+                a.id = if id.starts_with("dest-label:") {
+                    "destination"
+                } else {
+                    "navigation"
+                }
+                .into();
+            }
+            id if id.starts_with("category-label:") => {
+                let Some(item) = lib.categories.iter().find(|item| item.name == a.value) else {
+                    return Ok(());
+                };
+                a.value = item.id.clone();
+                a.id = "new-parent".into();
+            }
+            _ => {}
+        }
         let id = a.id.as_str();
         let mut changed = false;
         let mut draw = true;
@@ -630,13 +665,12 @@ impl Folders {
         match id {
             "open" => {
                 self.open = true;
-                self.retries = 0;
                 self.ui.collection_name = self.workspace.active().name.clone();
-                self.fetch_favorites(0)?;
             }
             "query" => {
                 self.ui.query = a.value.chars().take(200).collect();
                 self.ui.page = 0;
+                draw = false;
             }
             "navigation" => {
                 if a.value == "all"
@@ -745,7 +779,7 @@ impl Folders {
                 }
             }
             "select-all" => {
-                self.ui.selected = self.shown().iter().map(|g| hash(&g.url)).collect();
+                self.ui.selected = self.shown().iter().map(|g| gif_id(&g.url)).collect();
             }
             "clear-selection" => self.ui.selected.clear(),
             "destination" => self.ui.destination = a.value,
@@ -754,9 +788,9 @@ impl Folders {
                     .workspace
                     .active()
                     .library
-                    .visible(self.native(), "all", "")
+                    .visible(&[], "all", "")
                     .iter()
-                    .filter(|g| self.ui.selected.contains(&hash(&g.url)))
+                    .filter(|g| self.ui.selected.contains(&gif_id(&g.url)))
                     .map(|g| g.url.clone())
                     .collect();
                 let dest = (self.ui.destination != "unfiled").then(|| self.ui.destination.clone());
@@ -777,22 +811,57 @@ impl Folders {
             }
             "previous-page" => self.ui.page = self.ui.page.saturating_sub(1),
             "next-page" => self.ui.page += 1,
-            "refresh" => {
-                self.retries = 0;
-                self.fetch_favorites(0)?;
-            }
             "import" => {
-                self.request("files.open_text", json!({}), Some(Op::Import))?;
+                self.request(
+                    "files.open",
+                    json!({"title":"Import GIF collection","extensions":["json"]}),
+                    Some(Op::Import(self.account.clone())),
+                )?;
+            }
+            "import-result" if a.room == self.account => {
+                let id = self.next_id("collection");
+                self.workspace.import(&a.value, id)?;
+                self.ui = Ui::fresh();
+                self.ui.collection_name = self.workspace.active().name.clone();
+                changed = true;
+            }
+            "new-url" => {
+                self.ui.new_url = a.value.chars().take(2048).collect();
+                draw = false;
+            }
+            "add-url" => {
+                let url = self.ui.new_url.trim().to_owned();
+                if !url.starts_with("https://") || !link(&url) {
+                    return Err("Enter a valid HTTPS GIF link.".into());
+                }
+                let folder = (self.ui.active != "all" && self.ui.active != "unfiled")
+                    .then(|| self.ui.active.clone());
+                let lib = &mut self.workspace.active_mut().library;
+                if lib.saved.iter().any(|gif| gif.url == url) {
+                    return Err("This link is already in the collection.".into());
+                }
+                lib.saved.push(Favorite {
+                    url: url.clone(),
+                    src: url.clone(),
+                    name: "Saved GIF".into(),
+                    video: false,
+                    order: 0.0,
+                });
+                if let Some(folder) = folder {
+                    lib.assign(&BTreeSet::from([url]), Some(&folder))?;
+                }
+                self.ui.new_url.clear();
+                changed = true;
             }
             "export" => {
-                let text = self.workspace.export(&self.favorites)?;
+                let text = self.workspace.export(&[])?;
                 if json::to_string(&text).map_err(|e| e.to_string())?.len() > 980_000 {
                     return Err(
                         "The encoded export is too large; split this collection first.".into(),
                     );
                 }
                 self.request(
-                    "files.save_text",
+                    "files.save",
                     json!({"name":"Favorite-GIF-Folders.json","text":text}),
                     Some(Op::Export),
                 )?;
@@ -828,99 +897,27 @@ impl Folders {
                     self.ui.edit_name = label;
                 } else if let Some(id) = id.strip_prefix("delete:") {
                     self.ui.delete_id = id.into();
-                } else if let Some(id) = id.strip_prefix("move:") {
-                    let nav = self.navigation();
-                    let from = nav
-                        .iter()
-                        .position(|n| n["id"] == id)
-                        .ok_or("The folder no longer exists.")?;
-                    let delta = a.value.parse::<i32>().unwrap_or(0).clamp(-400, 400);
-                    let at =
-                        (from as i32 + delta).clamp(0, nav.len().saturating_sub(1) as i32) as usize;
-                    if at != from {
-                        let target = &nav[at];
-                        let dest = target["id"].as_str().unwrap_or_default();
-                        let lib = &self.workspace.active().library;
-                        let category = if target["category"] == true {
-                            Some(dest.into())
-                        } else {
-                            lib.folders
-                                .iter()
-                                .find(|f| f.id == dest)
-                                .and_then(|f| f.category_id.clone())
-                        };
-                        if let Some(pos) = lib.categories.iter().position(|c| c.id == id) {
-                            let target = lib
-                                .categories
-                                .iter()
-                                .position(|c| Some(c.id.as_str()) == category.as_deref())
-                                .unwrap_or(0);
-                            let item = self.workspace.active_mut().library.categories.remove(pos);
-                            self.workspace
-                                .active_mut()
-                                .library
-                                .categories
-                                .insert(target, item);
-                        } else {
-                            let before = if delta > 0 {
-                                lib.folders
-                                    .iter()
-                                    .position(|f| f.id == dest)
-                                    .and_then(|i| {
-                                        lib.folders
-                                            .iter()
-                                            .skip(i + 1)
-                                            .find(|f| f.category_id == category && f.id != id)
-                                    })
-                                    .map(|f| f.id.clone())
-                            } else {
-                                lib.folders
-                                    .iter()
-                                    .find(|f| f.id == dest)
-                                    .map(|f| f.id.clone())
-                            };
-                            self.workspace.active_mut().library.move_folder(
-                                id,
-                                before.as_deref(),
-                                category,
-                            )?;
-                        }
-                        changed = true;
-                    }
-                } else if let Some(id) = id.strip_prefix("assign:") {
-                    let gif = self.find_gif(id).ok_or("The GIF no longer exists.")?;
-                    let dest = (a.value != "unfiled").then_some(a.value);
-                    self.workspace
-                        .active_mut()
-                        .library
-                        .assign(&BTreeSet::from([gif.url]), dest.as_deref())?;
-                    changed = true;
                 } else if let Some(id) = id.strip_prefix("toggle:") {
                     if self.find_gif(id).is_some() && !self.ui.selected.remove(id) {
                         self.ui.selected.insert(id.into());
                     }
-                } else if let Some((id, draft)) = id
-                    .strip_prefix("pick:")
-                    .map(|id| (id, false))
-                    .or_else(|| id.strip_prefix("draft:").map(|id| (id, true)))
-                {
+                } else if let Some(id) = id.strip_prefix("draft:") {
                     let gif = self.find_gif(id).ok_or("The GIF no longer exists.")?;
                     if a.room.is_empty() {
                         return Err("Open a conversation before choosing a GIF.".into());
                     }
                     self.request(
-                        if draft {
-                            "composer.insert"
-                        } else {
-                            "messages.send"
-                        },
-                        if draft {
-                            json!({"room":a.room,"text":gif.url})
-                        } else {
-                            json!({"room":a.room,"body":gif.url})
-                        },
+                        "composer.insert",
+                        json!({"room":a.room,"text":gif.url}),
                         Some(Op::Sent),
                     )?;
+                } else if let Some(id) = id.strip_prefix("remove-gif:") {
+                    let gif = self.find_gif(id).ok_or("The GIF no longer exists.")?;
+                    let lib = &mut self.workspace.active_mut().library;
+                    lib.saved.retain(|item| item.url != gif.url);
+                    lib.assign(&BTreeSet::from([gif.url]), None)?;
+                    self.ui.selected.remove(id);
+                    changed = true;
                 }
             }
         }
@@ -934,62 +931,13 @@ impl Folders {
         }
         Ok(())
     }
-    fn navigation(&self) -> Vec<Value> {
-        let lib = &self.workspace.active().library;
-        let all = lib.visible(self.native(), "all", "");
-        let unfiled = lib.visible(self.native(), "unfiled", "");
-        let mut nav = vec![
-            json!({"id":"all","name":"All favorites","count":all.len()}),
-            json!({"id":"unfiled","name":"Unfiled","count":unfiled.len()}),
-        ];
-        for f in lib.folders.iter().filter(|f| f.category_id.is_none()) {
-            nav.push(json!({"id":f.id,"name":f.name,"count":all.iter().filter(|g|f.urls.contains(&g.url)).count(),"editable":true}));
-        }
-        for c in &lib.categories {
-            nav.push(json!({"id":c.id,"name":c.name,"category":true,"collapsed":c.collapsed,"editable":true}));
-            if !c.collapsed {
-                for f in lib
-                    .folders
-                    .iter()
-                    .filter(|f| f.category_id.as_deref() == Some(c.id.as_str()))
-                {
-                    nav.push(json!({"id":f.id,"name":f.name,"count":all.iter().filter(|g|f.urls.contains(&g.url)).count(),"indent":true,"editable":true}));
-                }
-            }
-        }
-        nav
-    }
-    fn draw(&mut self) -> std::result::Result<(), String> {
+    fn draw(&mut self) -> crate::model::Result<()> {
         if !self.open || !self.ready {
             return Ok(());
         }
         let shown = self.shown();
-        let pages = shown.len().div_ceil(PAGE).max(1);
-        self.ui.page = self.ui.page.min(pages - 1);
-        let lib = &self.workspace.active().library;
-        let mut folders = vec![json!({"id":"unfiled","name":"Unfiled"})];
-        folders.extend(lib.folders.iter().map(|f| json!({"id":f.id,"name":f.name})));
-        let mut categories = vec![json!({"id":"","name":"No category"})];
-        categories.extend(
-            lib.categories
-                .iter()
-                .map(|c| json!({"id":c.id,"name":c.name})),
-        );
-        let cards:Vec<_>=shown.iter().skip(self.ui.page*PAGE).take(PAGE).map(|gif|{let id=hash(&gif.url);let folder=lib.folders.iter().find(|f|f.urls.contains(&gif.url)).map_or("unfiled",|f|f.id.as_str());json!({"id":id,"src":if gif.src.starts_with("https://"){gif.src.as_str()}else{""},"label":if gif.name.is_empty(){"Favorite GIF"}else{&gif.name},"folder":folder,"selected":self.ui.selected.contains(&id)})}).collect();
-        let confirm = if self.ui.delete_id.is_empty() {
-            String::new()
-        } else if self.ui.delete_id.starts_with("collection:") {
-            "Delete this imported collection? Your Discord favorites are kept.".into()
-        } else {
-            "Delete this folder/category? GIFs are kept; affected folders become uncategorized."
-                .into()
-        };
-        let browser = json!({"version":1,"title":"Favorite GIF Folders","query":self.ui.query,"collections":self.workspace.collections.iter().map(|c|json!({"id":c.id,"name":c.name})).collect::<Vec<_>>(),"collection":self.workspace.active_id,"collection_name":self.ui.collection_name,"navigation":self.navigation(),"active":self.ui.active,"cards":cards,"folders":folders,"categories":categories,"destination":self.ui.destination,"total":shown.len(),"page":self.ui.page,"pages":pages,"selection_mode":self.ui.selection_mode,"selected_count":self.ui.selected.len(),"form_name":self.ui.new_name,"form_kind":self.ui.new_kind,"form_parent":self.ui.parent,"edit_id":self.ui.edit_id,"edit_name":self.ui.edit_name,"confirm_text":confirm,"error":self.ui.error,"status":if self.loading_favorites{"Loading your favorites…"}else{"Shift-click a GIF to insert its link. Performance options are in plugin settings."},"virtualize":self.virtualize,"lazy":self.lazy,"pause_offscreen":self.pause,"hover_only":self.hover});
-        self.request(
-            "ui.open_dialog",
-            json!({"tree":{"media_browser":browser}}),
-            None,
-        )
+        let tree = crate::nightly_ui::gallery(&self.workspace, &mut self.ui, shown);
+        self.request("ui.open_dialog", json!({"tree":tree}), None)
     }
     fn report(&mut self, error: String) {
         self.ui.error = error.clone();
@@ -1005,45 +953,19 @@ impl Folders {
 }
 impl Plugin for Folders {
     fn activate(&mut self, _: &Context<'_>, _: Activation) -> yapfast_pdk::Result<()> {
-        if let Err(error) = (|| {
-            self.request("ui.features", json!({}), Some(Op::Features))?;
-            self.request("account.me", json!({}), Some(Op::Account))?;
-            for key in [
-                "visible_only",
-                "lazy_previews",
-                "pause_offscreen",
-                "hover_only",
-            ] {
-                self.request(
-                    "settings.get",
-                    json!({"key":key}),
-                    Some(Op::Setting(key.into())),
-                )?;
-            }
-            self.request("settings.on_change", json!({}), Some(Op::Watch))
-        })() {
-            self.report(error)
+        self.buttons();
+        if let Err(error) = self.request("account.me", json!({}), Some(Op::Account)) {
+            self.report(error);
         }
         Ok(())
     }
+
     fn answered(&mut self, ctx: &Context<'_>) {
         for result in ctx.results() {
             if let Some(op) = self.pending.remove(&result.call) {
-                let watch = matches!(op, Op::Watch);
                 if let Err(error) = self.answer(op, result.answer.clone()) {
-                    self.report(error)
+                    self.report(error);
                 }
-                if watch {
-                    self.pending.insert(result.call, Op::Watch);
-                }
-            }
-        }
-    }
-    fn batch(&mut self, ctx: &Context<'_>) {
-        if ctx.results().is_empty() && self.retry_favorites {
-            self.retry_favorites = false;
-            if let Err(error) = self.fetch_favorites(0) {
-                self.report(error)
             }
         }
     }
