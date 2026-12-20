@@ -9,7 +9,7 @@
   ],
   "license": "GPL-3.0-or-later",
   "homepage": "https://github.com/dmor-me/Favorite-GIF-Folder",
-  "source": "https://github.com/dmor-me/Favorite-GIF-Folder",
+  "source": "https://github.com/dmor-me/Favorite-GIF-Folder/tree/yapfast-nightly/yapfast",
   "wasm": "plugin.wasm",
   "icon": "assets/icon.png",
   "activation": {
